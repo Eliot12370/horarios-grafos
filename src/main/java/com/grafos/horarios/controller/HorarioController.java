@@ -1,22 +1,21 @@
 package com.grafos.horarios.controller;
 
 import com.grafos.horarios.algorithm.ForwardCheckingSolver;
-import com.grafos.horarios.algorithm.ForwardCheckingSolver.ResultadoOptimizacion;
 import com.grafos.horarios.entity.*;
-import com.grafos.horarios.model.BloqueHorario;
-import com.grafos.horarios.model.GrafoNPartito;
-import com.grafos.horarios.model.Seccion;
+import com.grafos.horarios.model.*;
 import com.grafos.horarios.repository.CursoRepository;
 import com.grafos.horarios.service.ExcelImportService;
-import org.apache.poi.ss.usermodel.Row;
-import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayOutputStream;
 import java.util.*;
+import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/api/horarios")
@@ -24,36 +23,40 @@ public class HorarioController {
 
     private final CursoRepository cursoRepo;
     private final ExcelImportService excelImportService;
+    private final ForwardCheckingSolver solver = new ForwardCheckingSolver();
 
     public HorarioController(CursoRepository cursoRepo, ExcelImportService excelImportService) {
         this.cursoRepo = cursoRepo;
         this.excelImportService = excelImportService;
     }
 
-    public record BloqueDTO(int dia, int inicioMin, int finMin) {}
-    public record SeccionDTO(String codigoSeccion, String docente, int prioridad, List<BloqueDTO> bloques) {}
-    public record CursoDTO(String ciclo, String codigoCurso, String nombreCurso, int creditos, List<SeccionDTO> secciones) {}
-    public record SolicitudOptimizacionDTO(int creditosMaximos, int topK, List<CursoDTO> cursos) {}
-
-    public record AristaVisualDTO(int origenId, int destinoId) {}
-    public record GrafoVisualDTO(List<Seccion> vertices, List<AristaVisualDTO> aristas, int numParticiones) {}
-    public record RespuestaCompletaDTO(ResultadoOptimizacion optimizacion, GrafoVisualDTO grafoVisual) {}
-
     @GetMapping("/catalogo")
     public List<CursoEntity> obtenerCatalogo() {
         return cursoRepo.findAll();
     }
 
-    @PostMapping("/catalogo")
-    public ResponseEntity<?> crearCursoEnBD(@RequestBody CursoDTO dto) {
-        String ciclo = (dto.ciclo() == null || dto.ciclo().isBlank()) ? "Ciclo V" : dto.ciclo().trim();
-        CursoEntity curso = new CursoEntity(ciclo, dto.codigoCurso(), dto.nombreCurso(), dto.creditos());
-        for (SeccionDTO sDto : dto.secciones()) {
-            SeccionEntity sec = new SeccionEntity(sDto.codigoSeccion(), sDto.docente(), curso);
-            for (BloqueDTO bDto : sDto.bloques()) {
-                sec.getBloques().add(new BloqueEntity(bDto.dia(), bDto.inicioMin(), bDto.finMin(), sec));
+    @PostMapping("/cursos")
+    public ResponseEntity<?> crearCurso(@RequestBody NuevoCursoDTO dto) {
+        if (cursoRepo.existsByCodigo(dto.codigo.trim().toUpperCase())) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Ya existe un curso con ese código."));
+        }
+        String cicloLimpio = (dto.ciclo == null || dto.ciclo.isBlank()) ? "General" : dto.ciclo.trim();
+        CursoEntity curso = new CursoEntity(cicloLimpio, dto.codigo.trim().toUpperCase(), dto.nombre.trim(), dto.creditos);
+
+        for (NuevaSeccionDTO sDto : dto.secciones) {
+            SeccionEntity seccion = new SeccionEntity(sDto.codigoSeccion.trim(), sDto.profesor.trim(), curso);
+            for (BloqueDTO bDto : sDto.bloques) {
+                // Convierte minutos enviados por el modal web a índice de hora [0, 14] (0 = 08:00, 14 = 22:00)
+                int iniH = (bDto.inicioMinutos / 60) - BloqueHorario.HORA_BASE;
+                int finH = (bDto.finMinutos / 60) - BloqueHorario.HORA_BASE;
+                if (iniH < 0 || finH > BloqueHorario.HORA_MAX || iniH >= finH) {
+                    return ResponseEntity.badRequest().body(
+                            Map.of("error", "El horario debe estar dentro del rango permitido (08:00 a 22:00).")
+                    );
+                }
+                seccion.getBloques().add(new BloqueEntity(bDto.dia, iniH, finH, seccion));
             }
-            curso.getSecciones().add(sec);
+            curso.getSecciones().add(seccion);
         }
         return ResponseEntity.ok(cursoRepo.save(curso));
     }
@@ -61,98 +64,137 @@ public class HorarioController {
     @PostMapping("/importar-excel")
     public ResponseEntity<?> importarExcel(@RequestParam("file") MultipartFile file) {
         try {
-            int total = excelImportService.importarReemplazandoBD(file);
+            if (file.isEmpty()) {
+                return ResponseEntity.badRequest().body(Map.of("error", "El archivo Excel está vacío."));
+            }
+            int cursosImportados = excelImportService.importarDesdeExcel(file);
             return ResponseEntity.ok(Map.of(
-                    "mensaje", "Se importaron " + total + " cursos y se reemplazaron los datos anteriores."
+                    "mensaje", "Oferta académica cargada correctamente.",
+                    "cursosImportados", cursosImportados,
+                    "catalogo", cursoRepo.findAll()
             ));
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "error", "Error al leer el archivo Excel: " + e.getMessage()
-            ));
+            return ResponseEntity.badRequest().body(Map.of("error", "Error al leer el archivo Excel: " + e.getMessage()));
         }
     }
 
     @GetMapping("/plantilla-excel")
     public ResponseEntity<byte[]> descargarPlantillaExcel() throws Exception {
-        try (XSSFWorkbook wb = new XSSFWorkbook();
-             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+        try (Workbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.createSheet("Horarios");
-            String[] headers = {"Ciclo", "Codigo", "Curso", "Creditos", "Seccion", "Profesor", "Dia", "Hora_Inicio", "Hora_Fin"};
-            Row row0 = sheet.createRow(0);
-            for (int i = 0; i < headers.length; i++) {
-                row0.createCell(i).setCellValue(headers[i]);
+            String[] cols = {"Ciclo", "Codigo", "Curso", "Creditos", "Seccion", "Profesor", "Dia", "Hora_Inicio", "Hora_Fin"};
+            Row header = sheet.createRow(0);
+            for (int i = 0; i < cols.length; i++) {
+                header.createCell(i).setCellValue(cols[i]);
             }
-
-            String[][] ejemplo = {
+            String[][] ejemplos = {
                     {"Ciclo V", "MAT301", "Matemática Discreta II", "4", "A", "Dr. Leonhard Euler", "Lunes", "08:00", "10:00"},
                     {"Ciclo V", "MAT301", "Matemática Discreta II", "4", "A", "Dr. Leonhard Euler", "Miércoles", "08:00", "10:00"},
                     {"Ciclo VI", "IA401", "Inteligencia Artificial", "4", "01", "Dr. Alan Turing", "Martes", "10:00", "12:00"}
             };
-            for (int r = 0; r < ejemplo.length; r++) {
+            for (int r = 0; r < ejemplos.length; r++) {
                 Row row = sheet.createRow(r + 1);
-                for (int c = 0; c < ejemplo[r].length; c++) {
-                    row.createCell(c).setCellValue(ejemplo[r][c]);
+                for (int c = 0; c < ejemplos[r].length; c++) {
+                    row.createCell(c).setCellValue(ejemplos[r][c]);
                 }
             }
             wb.write(out);
             return ResponseEntity.ok()
-                    .header("Content-Disposition", "attachment; filename=plantilla_horarios.xlsx")
+                    .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=plantilla_horarios.xlsx")
+                    .contentType(MediaType.APPLICATION_OCTET_STREAM)
                     .body(out.toByteArray());
         }
     }
 
     @PostMapping("/optimizar")
-    public ResponseEntity<?> optimizarHorario(@RequestBody SolicitudOptimizacionDTO solicitud) {
-        if (solicitud.cursos() == null || solicitud.cursos().isEmpty()) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Seleccione al menos un curso del catálogo."));
+    public ResponseEntity<?> optimizar(@RequestBody SolicitudOptimizacionDTO req) {
+        if (req.cursos == null || req.cursos.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Debe seleccionar al menos un curso."));
         }
 
-        List<List<Seccion>> particiones = new ArrayList<>();
-        int idGlobal = 0;
+        GrafoNPartito grafo = new GrafoNPartito();
+        int nodoId = 0;
 
-        for (CursoDTO curso : solicitud.cursos()) {
-            if (curso.secciones() == null || curso.secciones().isEmpty()) {
-                return ResponseEntity.badRequest().body(Map.of(
-                        "error", "Debe marcar al menos una sección en " + curso.nombreCurso()
-                ));
-            }
-            List<Seccion> particionVi = new ArrayList<>();
-            for (SeccionDTO secDto : curso.secciones()) {
-                List<BloqueHorario> bloques = secDto.bloques().stream()
-                        .map(b -> new BloqueHorario(b.dia(), b.inicioMin(), b.finMin()))
+        for (CursoSeleccionadoDTO cDto : req.cursos) {
+            Optional<CursoEntity> optCurso = cursoRepo.findById(cDto.cursoId);
+            if (optCurso.isEmpty()) continue;
+            CursoEntity curso = optCurso.get();
+
+            List<Long> idsOrdenados = cDto.seccionesIdsOrdenadas;
+            int totalVi = idsOrdenados.size();
+            if (totalVi == 0) continue;
+
+            Map<Long, SeccionEntity> mapaSec = curso.getSecciones().stream()
+                    .collect(Collectors.toMap(SeccionEntity::getId, s -> s));
+
+            List<Seccion> particion = new ArrayList<>();
+            for (int idx = 0; idx < totalVi; idx++) {
+                SeccionEntity sEnt = mapaSec.get(idsOrdenados.get(idx));
+                if (sEnt == null) continue;
+
+                List<BloqueHorario> bloques = sEnt.getBloques().stream()
+                        .map(b -> new BloqueHorario(b.getDia(), b.getInicioHora(), b.getFinHora()))
                         .toList();
 
-                particionVi.add(new Seccion(
-                        idGlobal++,
-                        curso.codigoCurso(),
-                        curso.nombreCurso(),
-                        secDto.codigoSeccion(),
-                        secDto.docente(),
-                        curso.creditos(),
-                        secDto.prioridad(),
+                particion.add(new Seccion(
+                        nodoId++,
+                        curso.getCodigo(),
+                        curso.getNombre(),
+                        curso.getCreditos(),
+                        cDto.esPrioritario,
+                        sEnt.getCodigoSeccion(),
+                        sEnt.getProfesor(),
+                        idx + 1,
+                        totalVi,
                         bloques
                 ));
             }
-            particiones.add(particionVi);
-        }
-
-        GrafoNPartito grafo = new GrafoNPartito(particiones);
-        ForwardCheckingSolver solver = new ForwardCheckingSolver(grafo);
-        int k = solicitud.topK() > 0 ? solicitud.topK() : 5;
-        int cMax = solicitud.creditosMaximos() > 0 ? solicitud.creditosMaximos() : 22;
-        ResultadoOptimizacion resultado = solver.resolver(k, cMax);
-
-        List<Seccion> vertices = grafo.getTodosLosVertices();
-        List<AristaVisualDTO> aristas = new ArrayList<>();
-        for (int i = 0; i < vertices.size(); i++) {
-            for (int j = i + 1; j < vertices.size(); j++) {
-                if (grafo.sonCompatibles(vertices.get(i), vertices.get(j))) {
-                    aristas.add(new AristaVisualDTO(vertices.get(i).getIdGlobal(), vertices.get(j).getIdGlobal()));
-                }
+            if (!particion.isEmpty()) {
+                grafo.agregarParticion(particion);
             }
         }
 
-        GrafoVisualDTO grafoVisual = new GrafoVisualDTO(vertices, aristas, grafo.getNumeroParticiones());
-        return ResponseEntity.ok(new RespuestaCompletaDTO(resultado, grafoVisual));
+        grafo.construirAristasCompatibilidad();
+        ForwardCheckingSolver.ResultadoOptimizacion res = solver.resolver(grafo, req.creditosMaximos, req.topK);
+
+        Map<String, Object> respuesta = new LinkedHashMap<>();
+        respuesta.put("resultado", res);
+        respuesta.put("grafo", Map.of(
+                "particiones", grafo.getParticiones(),
+                "aristas", grafo.obtenerListaAristas()
+        ));
+        return ResponseEntity.ok(respuesta);
+    }
+
+    public static class SolicitudOptimizacionDTO {
+        public int creditosMaximos;
+        public int topK;
+        public List<CursoSeleccionadoDTO> cursos;
+    }
+
+    public static class CursoSeleccionadoDTO {
+        public Long cursoId;
+        public boolean esPrioritario;
+        public List<Long> seccionesIdsOrdenadas;
+    }
+
+    public static class NuevoCursoDTO {
+        public String ciclo;
+        public String codigo;
+        public String nombre;
+        public int creditos;
+        public List<NuevaSeccionDTO> secciones;
+    }
+
+    public static class NuevaSeccionDTO {
+        public String codigoSeccion;
+        public String profesor;
+        public List<BloqueDTO> bloques;
+    }
+
+    public static class BloqueDTO {
+        public int dia;
+        public int inicioMinutos;
+        public int finMinutos;
     }
 }

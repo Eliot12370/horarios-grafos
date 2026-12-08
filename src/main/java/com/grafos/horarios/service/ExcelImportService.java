@@ -21,8 +21,8 @@ public class ExcelImportService {
     }
 
     @Transactional
-    public int importarReemplazandoBD(MultipartFile archivo) throws Exception {
-        // 1. Borra los cursos predeterminados o la carga anterior
+    public int importarDesdeExcel(MultipartFile archivo) throws Exception {
+        // 1. Limpia todos los cursos, secciones y bloques anteriores y fuerza el borrado inmediato en H2
         cursoRepo.deleteAll();
         cursoRepo.flush();
 
@@ -37,20 +37,25 @@ public class ExcelImportService {
                 Row fila = hoja.getRow(i);
                 if (fila == null) continue;
 
-                // Columnas: 0:Ciclo | 1:Codigo | 2:Curso | 3:Creditos | 4:Seccion | 5:Profesor | 6:Dia | 7:Inicio | 8:Fin
                 String ciclo = formatter.formatCellValue(fila.getCell(0)).trim();
                 String codigo = formatter.formatCellValue(fila.getCell(1)).trim().toUpperCase();
                 String nombre = formatter.formatCellValue(fila.getCell(2)).trim();
                 if (codigo.isEmpty() || nombre.isEmpty()) continue;
 
+                String cicloFinal = ciclo.isEmpty() ? "General" : ciclo;
                 int creditos = Integer.parseInt(formatter.formatCellValue(fila.getCell(3)).trim());
                 String codSeccion = formatter.formatCellValue(fila.getCell(4)).trim();
                 String profesor = formatter.formatCellValue(fila.getCell(5)).trim();
                 int dia = parsearDia(formatter.formatCellValue(fila.getCell(6)).trim());
-                int inicioMin = parsearHoraAMinutos(formatter.formatCellValue(fila.getCell(7)).trim());
-                int finMin = parsearHoraAMinutos(formatter.formatCellValue(fila.getCell(8)).trim());
+                int inicioHora = parsearHoraAIndice(formatter.formatCellValue(fila.getCell(7)).trim());
+                int finHora = parsearHoraAIndice(formatter.formatCellValue(fila.getCell(8)).trim());
 
-                String cicloFinal = ciclo.isEmpty() ? "General" : ciclo;
+                if (inicioHora < 0 || finHora > 14 || inicioHora >= finHora) {
+                    throw new IllegalArgumentException(
+                            "Fila " + (i + 1) + " (" + codigo + "): horario fuera del rango 08:00 - 22:00."
+                    );
+                }
+
                 CursoEntity curso = mapaCursos.computeIfAbsent(codigo,
                         k -> new CursoEntity(cicloFinal, codigo, nombre, creditos));
 
@@ -61,7 +66,7 @@ public class ExcelImportService {
                     return s;
                 });
 
-                seccion.getBloques().add(new BloqueEntity(dia, inicioMin, finMin, seccion));
+                seccion.getBloques().add(new BloqueEntity(dia, inicioHora, finHora, seccion));
             }
         }
 
@@ -80,8 +85,10 @@ public class ExcelImportService {
         return 7;
     }
 
-    private int parsearHoraAMinutos(String hhmm) {
+    // Convierte "08:00" -> 0, "09:00" -> 1, ..., "22:00" -> 14
+    private int parsearHoraAIndice(String hhmm) {
         String[] partes = hhmm.split(":");
-        return Integer.parseInt(partes[0].trim()) * 60 + Integer.parseInt(partes[1].trim());
+        int hora24 = Integer.parseInt(partes[0].trim());
+        return hora24 - 8;
     }
 }

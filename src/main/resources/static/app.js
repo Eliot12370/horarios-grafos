@@ -1,23 +1,15 @@
-const DIAS = ["", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
-const DIAS_FULL = ["", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
-const PALETA = ["#1d4ed8", "#047857", "#b45309", "#6d28d9", "#be123c", "#0f766e", "#4338ca"];
+let catalogoCursos = [];
+// Map<cursoId, { curso, seccionesIdsOrdenadas, esPrioritario }>
+const seleccionUsuario = new Map();
+let ultimaRespuesta = null;
+let cursoIdModalActual = null;
 
-let catalogoBD = [];
-// Mapa: cursoId -> { seleccionado: boolean, seccionesOrdenadas: [ { id, activa } ] }
-let estadoCursos = new Map();
-let cursoEditandoModalId = null;
-
-let solucionesActuales = [];
-let ultimoGrafoVisual = null;
-
-// Estado temporal del Modal BD
-let bdBloquesTemp = [];
-let bdSeccionesTemp = [];
+const PALETA_COLORES = ["#2563eb", "#059669", "#7c3aed", "#db2777", "#d97706", "#0891b2", "#4f46e5"];
+const DIAS_SEMANA = ["", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
 
 document.addEventListener("DOMContentLoaded", async () => {
     dibujarGrillaBase();
 
-    // 1. Registrar TODOS los eventos primero (antes de llamar al servidor)
     document.getElementById("btnOptimizar").addEventListener("click", ejecutarOptimizacion);
     document.getElementById("creditosMax").addEventListener("input", actualizarCreditosUI);
 
@@ -37,7 +29,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("btnBdAddSeccion").addEventListener("click", agregarSeccionModalBD);
     document.getElementById("btnGuardarEnBD").addEventListener("click", guardarCursoEnBD);
 
-    // 2. Cargar catálogo desde BD de forma segura
     try {
         await cargarCatalogoDesdeBD();
     } catch (err) {
@@ -45,13 +36,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 });
 
-function minutesToTime(min) {
-    return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+async function cargarCatalogoDesdeBD() {
+    const res = await fetch("/api/horarios/catalogo");
+    catalogoCursos = await res.json();
+    poblarSelectorCiclos();
+    renderizarListaCursosCompacta();
+    renderizarSeleccionados();
+    actualizarCreditosUI();
 }
 
-function timeToMinutes(hhmm) {
-    const [h, m] = hhmm.split(":").map(Number);
-    return h * 60 + m;
+function poblarSelectorCiclos() {
+    const select = document.getElementById("selectCiclo");
+    const ciclos = [...new Set(catalogoCursos.map(c => c.ciclo || "General"))].sort();
+    select.innerHTML = `<option value="">-- Elegir Ciclo --</option>` +
+        ciclos.map(c => `<option value="${c}">${c}</option>`).join("");
+    if (ciclos.length > 0) {
+        select.value = ciclos[0];
+    }
 }
 
 async function subirArchivoExcel(e) {
@@ -61,507 +62,565 @@ async function subirArchivoExcel(e) {
     const formData = new FormData();
     formData.append("file", file);
 
-    const resp = await fetch("/api/horarios/importar-excel", {
-        method: "POST",
-        body: formData
-    });
-    const data = await resp.json();
-
-    if (!resp.ok) {
-        alert(data.error || "Error al importar el archivo Excel.");
-        e.target.value = "";
-        return;
-    }
-
-    alert(data.mensaje);
-    estadoCursos.clear(); // Borra el estado de los cursos predeterminados anteriores
-    e.target.value = "";
-    await cargarCatalogoDesdeBD();
-}
-
-async function cargarCatalogoDesdeBD() {
-    const resp = await fetch("/api/horarios/catalogo");
-    catalogoBD = await resp.json();
-
-    // Poblar selector de ciclos únicos
-    const ciclos = [...new Set(catalogoBD.map(c => c.ciclo || "Ciclo V"))];
-    const selectCiclo = document.getElementById("selectCiclo");
-    const cicloPrevio = selectCiclo.value;
-
-    selectCiclo.innerHTML = `<option value="">-- Elegir Ciclo --</option>` +
-        ciclos.map(ci => `<option value="${ci}">${ci}</option>`).join("");
-
-    if (ciclos.includes(cicloPrevio)) {
-        selectCiclo.value = cicloPrevio;
-    } else if (ciclos.length > 0) {
-        selectCiclo.value = ciclos[0]; // Selecciona el primer ciclo disponible
-    }
-
-    catalogoBD.forEach(curso => {
-        if (!estadoCursos.has(curso.id)) {
-            estadoCursos.set(curso.id, {
-                seleccionado: false,
-                seccionesOrdenadas: curso.secciones.map(s => ({ id: s.id, activa: true }))
-            });
+    try {
+        const res = await fetch("/api/horarios/importar-excel", { method: "POST", body: formData });
+        const data = await res.json();
+        if (!res.ok) {
+            alert(data.error || "Error al importar el archivo Excel.");
+            return;
         }
-    });
-
-    renderizarListaCursosCompacta();
-    actualizarCreditosUI();
+        seleccionUsuario.clear();
+        catalogoCursos = data.catalogo;
+        poblarSelectorCiclos();
+        renderizarListaCursosCompacta();
+        renderizarSeleccionados();
+        actualizarCreditosUI();
+        alert(`Se cargaron ${data.cursosImportados} cursos desde "${file.name}".`);
+    } catch (err) {
+        alert("No se pudo conectar con el servidor al subir el Excel.");
+    } finally {
+        e.target.value = "";
+    }
 }
 
 function renderizarListaCursosCompacta() {
+    const cont = document.getElementById("listaCursosCompacta");
     const cicloElegido = document.getElementById("selectCiclo").value;
-    const textoBusq = document.getElementById("buscadorCursos").value.trim().toLowerCase();
+    const textoBuscado = document.getElementById("buscadorCursos").value.trim().toLowerCase();
 
-    // 1. Sección superior: Cursos ya elegidos (pueden ser de distintos ciclos) con opción de quitar
-    const seleccionados = catalogoBD.filter(c => estadoCursos.get(c.id)?.seleccionado);
-    const contSel = document.getElementById("cursosSeleccionadosResumen");
-
-    if (seleccionados.length === 0) {
-        contSel.innerHTML = `<div class="hint" style="margin-bottom:0;">Aún no has añadido cursos. Elige un ciclo abajo o usa el buscador.</div>`;
-    } else {
-        contSel.innerHTML = seleccionados.map(c => {
-            const est = estadoCursos.get(c.id);
-            const activasCount = est.seccionesOrdenadas.filter(s => s.activa).length;
-            const totalCount = est.seccionesOrdenadas.length;
-            const cicloTag = c.ciclo || "Ciclo V";
-
-            return `
-            <div class="curso-row-card seleccionado">
-                <div style="flex:1;">
-                    <div><strong>${c.codigo}</strong> - ${c.nombre} <span class="badge-info" style="font-size:0.7rem;">${cicloTag}</span></div>
-                    <div class="curso-meta">${c.creditos} créd. · ${activasCount} de ${totalCount} secciones activas</div>
-                </div>
-                <div style="display:flex; gap:5px; align-items:center;">
-                    <button type="button" class="btn-elegir-sec" onclick="abrirModalSecciones(${c.id})">
-                        Secciones (${activasCount})
-                    </button>
-                    <button type="button" onclick="toggleCurso(${c.id}, false)"
-                            style="background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5; border-radius:5px; padding:0.35rem 0.55rem; cursor:pointer; font-weight:bold;"
-                            title="Eliminar curso de mi selección">✕</button>
-                </div>
-            </div>`;
-        }).join("");
-    }
-
-    // 2. Sección inferior: Catálogo filtrado por Buscador Global (todos los ciclos) o por Ciclo seleccionado
-    let filtrados = [];
-    if (textoBusq.length > 0) {
-        filtrados = catalogoBD.filter(c =>
-            c.codigo.toLowerCase().includes(textoBusq) ||
-            c.nombre.toLowerCase().includes(textoBusq) ||
-            (c.ciclo && c.ciclo.toLowerCase().includes(textoBusq))
-        );
-    } else if (cicloElegido) {
-        filtrados = catalogoBD.filter(c => (c.ciclo || "Ciclo V") === cicloElegido);
-    }
-
-    const cont = document.getElementById("listaCatalogoCursos");
-    if (filtrados.length === 0) {
-        cont.innerHTML = `<div class="hint">No se encontraron cursos para el filtro actual.</div>`;
+    if (!cicloElegido && !textoBuscado) {
+        cont.innerHTML = `<p class="empty-msg">Selecciona un ciclo arriba o escribe en el buscador para añadir cursos.</p>`;
         return;
     }
 
-    cont.innerHTML = filtrados.map(c => {
-        const est = estadoCursos.get(c.id);
-        const cicloTag = c.ciclo || "Ciclo V";
-        return `
-        <div class="curso-row-card" style="opacity:${est.seleccionado ? '0.65' : '1'};">
-            <div style="flex:1;">
-                <div><strong>${c.codigo}</strong> - ${c.nombre} <small style="color:#64748b;">(${cicloTag})</small></div>
-                <div class="curso-meta">${c.creditos} créd. · ${c.secciones.length} secciones disponibles</div>
+    const filtrados = catalogoCursos.filter(c => {
+        if (textoBuscado) {
+            return c.nombre.toLowerCase().includes(textoBuscado) ||
+                c.codigo.toLowerCase().includes(textoBuscado) ||
+                (c.ciclo && c.ciclo.toLowerCase().includes(textoBuscado));
+        }
+        return (c.ciclo || "General") === cicloElegido;
+    });
+
+    if (filtrados.length === 0) {
+        cont.innerHTML = `<p class="empty-msg">No se encontraron cursos con ese filtro.</p>`;
+        return;
+    }
+
+    cont.innerHTML = "";
+    filtrados.forEach(curso => {
+        const yaAgregado = seleccionUsuario.has(curso.id);
+        const row = document.createElement("div");
+        row.className = "curso-row";
+        row.innerHTML = `
+            <div>
+                <div class="curso-row-title">${curso.codigo} - ${curso.nombre}</div>
+                <div class="curso-row-sub">
+                    <span class="badge-ciclo-mini">${curso.ciclo || "General"}</span> · ${curso.creditos} créd. · ${curso.secciones.length} secciones
+                </div>
             </div>
-            <button type="button" class="btn-elegir-sec" ${est.seleccionado ? "disabled" : ""}
-                    onclick="toggleCurso(${c.id}, true)">
-                ${est.seleccionado ? "Añadido ✓" : "+ Añadir"}
+            <button type="button" class="btn-add-curso ${yaAgregado ? "added" : ""}" ${yaAgregado ? "disabled" : ""}>
+                ${yaAgregado ? "✓ Añadido" : "+ Añadir"}
             </button>
-        </div>`;
-    }).join("");
+        `;
+        if (!yaAgregado) {
+            row.querySelector("button").addEventListener("click", () => agregarCursoASeleccion(curso));
+        }
+        cont.appendChild(row);
+    });
 }
 
-function toggleCurso(cursoId, checked) {
-    const est = estadoCursos.get(cursoId);
-    if (!est) return;
-    est.seleccionado = checked;
+function agregarCursoASeleccion(curso) {
+    seleccionUsuario.set(curso.id, {
+        curso: curso,
+        seccionesIdsOrdenadas: curso.secciones.map(s => s.id),
+        esPrioritario: false
+    });
+    renderizarSeleccionados();
     renderizarListaCursosCompacta();
     actualizarCreditosUI();
 }
 
-function actualizarCreditosUI() {
-    const max = parseInt(document.getElementById("creditosMax").value, 10) || 22;
-    let suma = 0;
-    catalogoBD.forEach(c => {
-        if (estadoCursos.get(c.id)?.seleccionado) suma += c.creditos;
-    });
-    const badge = document.getElementById("resumenCreditos");
-    badge.textContent = `${suma} / ${max} créd.`;
-    badge.style.background = suma > max ? "#fef3c7" : "#e0e7ff";
-    badge.style.color = suma > max ? "#92400e" : "#1e3a8a";
+function quitarCursoDeSeleccion(cursoId) {
+    seleccionUsuario.delete(cursoId);
+    renderizarSeleccionados();
+    renderizarListaCursosCompacta();
+    actualizarCreditosUI();
 }
 
-// --- VENTANA FLOTANTE (MODAL) DE SECCIONES Y PRIORIDADES ---
-function abrirModalSecciones(cursoId) {
-    cursoEditandoModalId = cursoId;
-    const curso = catalogoBD.find(c => c.id === cursoId);
-    const est = estadoCursos.get(cursoId);
+function togglePrioridadCurso(cursoId) {
+    const item = seleccionUsuario.get(cursoId);
+    if (!item) return;
+    item.esPrioritario = !item.esPrioritario;
+    renderizarSeleccionados();
+}
 
-    document.getElementById("tituloModalSecciones").textContent = `${curso.codigo} — ${curso.nombre}`;
-    const ul = document.getElementById("listaModalSecciones");
+function renderizarSeleccionados() {
+    const cont = document.getElementById("listaCursosSeleccionados");
+    if (seleccionUsuario.size === 0) {
+        cont.innerHTML = `<p class="empty-msg">Aún no has seleccionado cursos.</p>`;
+        return;
+    }
 
-    ul.innerHTML = est.seccionesOrdenadas.map(item => {
-        const sec = curso.secciones.find(s => s.id === item.id);
-        const horariosTxt = sec.bloques.map(b => `${DIAS[b.dia]} ${minutesToTime(b.inicioMin)}-${minutesToTime(b.finMin)}`).join(" | ");
-        return `
-        <li class="seccion-item" draggable="true" data-sec-id="${sec.id}">
-            <span class="drag-handle" title="Arrastrar para cambiar prioridad">☰</span>
-            <input type="checkbox" ${item.activa ? "checked" : ""} onchange="sincronizarEstadoDesdeModal()">
-            <div class="sec-info">
-                <strong>Sección ${sec.codigoSeccion}</strong> · Prof. ${sec.docente}<br>
-                <small style="color:#475569">${horariosTxt}</small>
+    cont.innerHTML = "";
+    seleccionUsuario.forEach((item, cursoId) => {
+        const c = item.curso;
+        const div = document.createElement("div");
+        div.className = `sel-item ${item.esPrioritario ? "prioritario" : ""}`;
+        div.innerHTML = `
+            <div class="sel-item-top">
+                <div class="sel-item-info">
+                    <strong>${c.codigo} - ${c.nombre}</strong>
+                    <small>${c.ciclo || "General"} · ${c.creditos} créd. · ${item.seccionesIdsOrdenadas.length}/${c.secciones.length} sec. activas</small>
+                </div>
             </div>
-            <span class="sec-peso">r=1 · w=1.00</span>
-        </li>`;
-    }).join("");
+            <div class="sel-item-actions">
+                <button type="button" class="btn-prio-toggle ${item.esPrioritario ? "activo" : ""}" title="Marcar como curso obligatorio / crítico">
+                    ${item.esPrioritario ? "★ Obligatorio" : "☆ Opcional"}
+                </button>
+                <button type="button" class="btn-sec-modal">Secciones</button>
+                <button type="button" class="btn-quitar" title="Quitar curso">✕</button>
+            </div>
+        `;
+        div.querySelector(".btn-prio-toggle").addEventListener("click", () => togglePrioridadCurso(cursoId));
+        div.querySelector(".btn-sec-modal").addEventListener("click", () => abrirModalSecciones(cursoId));
+        div.querySelector(".btn-quitar").addEventListener("click", () => quitarCursoDeSeleccion(cursoId));
+        cont.appendChild(div);
+    });
+}
 
-    inicializarDragAndDropModal(ul);
-    sincronizarEstadoDesdeModal();
+function abrirModalSecciones(cursoId) {
+    cursoIdModalActual = cursoId;
+    const item = seleccionUsuario.get(cursoId);
+    if (!item) return;
+
+    const curso = item.curso;
+    document.getElementById("modalSecTitulo").textContent = `${curso.codigo} - ${curso.nombre}`;
+
+    const ordenMap = new Map();
+    item.seccionesIdsOrdenadas.forEach((id, idx) => ordenMap.set(id, idx));
+
+    const seccionesOrdenadas = [...curso.secciones].sort((a, b) => {
+        const posA = ordenMap.has(a.id) ? ordenMap.get(a.id) : 999;
+        const posB = ordenMap.has(b.id) ? ordenMap.get(b.id) : 999;
+        return posA - posB;
+    });
+
+    const lista = document.getElementById("contenedorDragSecciones");
+    lista.innerHTML = "";
+
+    seccionesOrdenadas.forEach(sec => {
+        const activa = item.seccionesIdsOrdenadas.includes(sec.id);
+        const horariosTxt = sec.bloques.map(b =>
+            `${DIAS_SEMANA[b.dia].slice(0, 3)} ${minAHora(b.inicioMinutos)}-${minAHora(b.finMinutos)}`
+        ).join(", ");
+
+        const row = document.createElement("div");
+        row.className = "sec-item";
+        row.draggable = true;
+        row.dataset.secId = sec.id;
+        row.innerHTML = `
+            <input type="checkbox" class="chk-sec" ${activa ? "checked" : ""}>
+            <span class="rank-tag">#1</span>
+            <div>
+                <strong>Sec. ${sec.codigoSeccion}</strong> · ${sec.profesor}<br>
+                <small style="color:#64748b">${horariosTxt}</small>
+            </div>
+            <span class="peso-tag">w = 1.00</span>
+        `;
+
+        row.querySelector(".chk-sec").addEventListener("change", () => guardarOrdenDesdeModal());
+        lista.appendChild(row);
+    });
+
+    habilitarDragAndDropModal(lista);
+    recalcularPesosModal();
     document.getElementById("modalSecciones").classList.remove("hidden");
 }
 
 function cerrarModalSecciones() {
-    sincronizarEstadoDesdeModal();
+    guardarOrdenDesdeModal();
     document.getElementById("modalSecciones").classList.add("hidden");
-    cursoEditandoModalId = null;
-    renderizarListaCursosCompacta();
+    cursoIdModalActual = null;
 }
 
-function inicializarDragAndDropModal(ul) {
-    let draggedItem = null;
-    ul.querySelectorAll(".seccion-item").forEach(item => {
-        item.addEventListener("dragstart", () => {
-            draggedItem = item;
-            item.classList.add("dragging");
-        });
-        item.addEventListener("dragend", () => {
-            item.classList.remove("dragging");
-            draggedItem = null;
-            sincronizarEstadoDesdeModal();
-        });
-        item.addEventListener("dragover", e => {
-            e.preventDefault();
-            const afterElement = getDragAfterElement(ul, e.clientY);
-            if (afterElement == null) ul.appendChild(draggedItem);
-            else ul.insertBefore(draggedItem, afterElement);
-        });
+function guardarOrdenDesdeModal() {
+    if (cursoIdModalActual === null) return;
+    const item = seleccionUsuario.get(cursoIdModalActual);
+    if (!item) return;
+
+    const rows = document.querySelectorAll("#contenedorDragSecciones .sec-item");
+    const nuevasActivas = [];
+    rows.forEach(r => {
+        if (r.querySelector(".chk-sec").checked) {
+            nuevasActivas.push(Number(r.dataset.secId));
+        }
+    });
+    item.seccionesIdsOrdenadas = nuevasActivas;
+    recalcularPesosModal();
+    renderizarSeleccionados();
+}
+
+function recalcularPesosModal() {
+    const item = seleccionUsuario.get(cursoIdModalActual);
+    const alpha = (item && item.esPrioritario) ? 2.0 : 1.0;
+
+    const rows = [...document.querySelectorAll("#contenedorDragSecciones .sec-item")];
+    const activas = rows.filter(r => r.querySelector(".chk-sec").checked);
+    const totalVi = activas.length;
+
+    let rank = 1;
+    rows.forEach(r => {
+        const chk = r.querySelector(".chk-sec");
+        const rankTag = r.querySelector(".rank-tag");
+        const pesoTag = r.querySelector(".peso-tag");
+        if (chk.checked) {
+            const w = ((totalVi - rank + 1) / totalVi) * alpha;
+            rankTag.textContent = `#${rank}`;
+            pesoTag.textContent = `w = ${w.toFixed(2)}`;
+            rank++;
+        } else {
+            rankTag.textContent = "-";
+            pesoTag.textContent = "omitida";
+        }
     });
 }
 
-function getDragAfterElement(container, y) {
-    const items = [...container.querySelectorAll(".seccion-item:not(.dragging)")];
-    return items.reduce((closest, child) => {
-        const box = child.getBoundingClientRect();
-        const offset = y - box.top - box.height / 2;
-        if (offset < 0 && offset > closest.offset) return { offset, element: child };
-        return closest;
-    }, { offset: Number.NEGATIVE_INFINITY }).element;
+function habilitarDragAndDropModal(container) {
+    let dragged = null;
+    container.addEventListener("dragstart", e => {
+        if (e.target.classList.contains("sec-item")) {
+            dragged = e.target;
+            e.target.classList.add("dragging");
+        }
+    });
+    container.addEventListener("dragend", e => {
+        if (e.target.classList.contains("sec-item")) {
+            e.target.classList.remove("dragging");
+            dragged = null;
+            guardarOrdenDesdeModal();
+        }
+    });
+    container.addEventListener("dragover", e => {
+        e.preventDefault();
+        const after = [...container.querySelectorAll(".sec-item:not(.dragging)")].reduce((closest, child) => {
+            const box = child.getBoundingClientRect();
+            const offset = e.clientY - box.top - box.height / 2;
+            if (offset < 0 && offset > closest.offset) return { offset, element: child };
+            return closest;
+        }, { offset: Number.NEGATIVE_INFINITY }).element;
+
+        if (after == null) container.appendChild(dragged);
+        else container.insertBefore(dragged, after);
+    });
 }
 
-function sincronizarEstadoDesdeModal() {
-    if (cursoEditandoModalId === null) return;
-    const ul = document.getElementById("listaModalSecciones");
-    const items = [...ul.querySelectorAll(".seccion-item")];
-    const activos = items.filter(li => li.querySelector("input[type='checkbox']").checked);
-    const totalVi = activos.length;
+function actualizarCreditosUI() {
+    const max = Number(document.getElementById("creditosMax").value) || 22;
+    let suma = 0;
+    seleccionUsuario.forEach(item => suma += item.curso.creditos);
 
-    const nuevoOrden = [];
-    let rank = 1;
+    const badge = document.getElementById("badgeCreditos");
+    badge.textContent = `${suma} / ${max} créd.`;
+    badge.className = suma > max ? "badge-creditos warn" : "badge-creditos ok";
+}
 
-    items.forEach(li => {
-        const secId = Number(li.dataset.secId);
-        const activa = li.querySelector("input[type='checkbox']").checked;
-        const badge = li.querySelector(".sec-peso");
-
-        nuevoOrden.push({ id: secId, activa });
-
-        if (activa) {
-            const w = (totalVi - rank + 1) / totalVi;
-            badge.textContent = `r=${rank} · w=${w.toFixed(2)}`;
-            badge.classList.remove("inactivo");
-            rank++;
-        } else {
-            badge.textContent = "Omitida";
-            badge.classList.add("inactivo");
+async function ejecutarOptimizacion() {
+    const cursosPayload = [];
+    seleccionUsuario.forEach((item, cursoId) => {
+        if (item.seccionesIdsOrdenadas.length > 0) {
+            cursosPayload.push({
+                cursoId: cursoId,
+                esPrioritario: item.esPrioritario,
+                seccionesIdsOrdenadas: item.seccionesIdsOrdenadas
+            });
         }
     });
 
-    estadoCursos.get(cursoEditandoModalId).seccionesOrdenadas = nuevoOrden;
-}
-
-// --- ENVÍO AL SOLVER EN JAVA ---
-async function ejecutarOptimizacion() {
-    const alerta = document.getElementById("alertaError");
-    alerta.classList.add("hidden");
-
-    const cursosPayload = [];
-    catalogoBD.forEach(curso => {
-        const est = estadoCursos.get(curso.id);
-        if (!est || !est.seleccionado) return;
-
-        const seccionesActivas = [];
-        let prioridad = 1;
-        est.seccionesOrdenadas.forEach(item => {
-            if (item.activa) {
-                const secObj = curso.secciones.find(s => s.id === item.id);
-                seccionesActivas.push({
-                    codigoSeccion: secObj.codigoSeccion,
-                    docente: secObj.docente,
-                    prioridad: prioridad++,
-                    bloques: secObj.bloques.map(b => ({ dia: b.dia, inicioMin: b.inicioMin, finMin: b.finMin }))
-                });
-            }
-        });
-
-        cursosPayload.push({
-            ciclo: curso.ciclo || "Ciclo V",
-            codigoCurso: curso.codigo,
-            nombreCurso: curso.nombre,
-            creditos: curso.creditos,
-            secciones: seccionesActivas
-        });
-    });
+    if (cursosPayload.length === 0) {
+        alert("Selecciona al menos un curso con secciones activas.");
+        return;
+    }
 
     const payload = {
-        creditosMaximos: parseInt(document.getElementById("creditosMax").value, 10),
-        topK: parseInt(document.getElementById("topK").value, 10),
+        creditosMaximos: Number(document.getElementById("creditosMax").value),
+        topK: Number(document.getElementById("topK").value),
         cursos: cursosPayload
     };
 
-    const resp = await fetch("/api/horarios/optimizar", {
+    const res = await fetch("/api/horarios/optimizar", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
     });
-    const data = await resp.json();
+    const data = await res.json();
+    ultimaRespuesta = data;
 
-    if (!resp.ok) {
-        alerta.textContent = data.error || "Error al optimizar.";
-        alerta.classList.remove("hidden");
-        return;
-    }
+    const r = data.resultado;
+    document.getElementById("kpiClique").textContent = `${r.maxCursosLogrados} / ${r.cursosSolicitados} cursos`;
+    document.getElementById("kpiPrioritarios").textContent = r.totalPrioritariosSolicitados > 0
+        ? `${r.maxPrioritariosLogrados} / ${r.totalPrioritariosSolicitados} oblig.`
+        : "Sin obligatorios";
+    document.getElementById("kpiPoda").textContent = `${r.ramasPodadas} podas (${r.nodosEvaluados} eval.)`;
+    document.getElementById("kpiTiempo").textContent = `${r.tiempoMs.toFixed(2)} ms`;
 
-    const opt = data.optimizacion;
-    ultimoGrafoVisual = data.grafoVisual;
-
-    document.getElementById("metOmega").textContent = opt.omegaAlcanzado === opt.cursosSolicitados
-        ? `Completo: ${opt.omegaAlcanzado} de ${opt.cursosSolicitados} cursos`
-        : `Máximo posible: ${opt.omegaAlcanzado} de ${opt.cursosSolicitados} cursos`;
-    document.getElementById("metDensidad").textContent = `${(opt.densidadGrafo * 100).toFixed(1)}% (${opt.totalAristas} aristas)`;
-    document.getElementById("metPoda").textContent = `${opt.nodosEvaluados} eval. / ${opt.ramasPodadas} podadas`;
-    document.getElementById("metTiempo").textContent = `${opt.tiempoEjecucionMs.toFixed(3)} ms`;
-
-    solucionesActuales = opt.mejoresHorarios || [];
-    renderizarTabsSoluciones();
-
-    if (solucionesActuales.length > 0) {
+    renderizarSelectorRanking(r.topSoluciones);
+    if (r.topSoluciones.length > 0) {
         mostrarSolucion(0);
     } else {
         dibujarGrillaBase();
-        dibujarGrafoSVG(ultimoGrafoVisual, []);
-        document.getElementById("detalleAptitud").textContent = "Sin clique transversal válido (todos los cursos exceden C_max o tienen cruces).";
+        const alerta = document.getElementById("alertaSolucion");
+        alerta.className = "alerta-warn";
+        alerta.textContent = "Ningún curso cabe dentro del límite de créditos C_max especificado.";
     }
 }
 
-function renderizarTabsSoluciones() {
-    document.getElementById("tabsSoluciones").innerHTML = solucionesActuales.map((_, idx) =>
-        `<button class="tab-btn ${idx === 0 ? 'active' : ''}" onclick="mostrarSolucion(${idx})">#${idx + 1}</button>`
-    ).join("");
+function renderizarSelectorRanking(soluciones) {
+    const cont = document.getElementById("rankingSelector");
+    cont.innerHTML = "";
+    soluciones.forEach((sol, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pill" + (idx === 0 ? " active" : "");
+        btn.textContent = `Opción #${idx + 1} (${sol.totalCursosIncluidos} cursos · ${sol.puntajePreferencia.toFixed(2)} pts)`;
+        btn.onclick = () => {
+            document.querySelectorAll(".pill").forEach(p => p.classList.remove("active"));
+            btn.classList.add("active");
+            mostrarSolucion(idx);
+        };
+        cont.appendChild(btn);
+    });
 }
 
-function mostrarSolucion(indice) {
-    document.querySelectorAll(".tab-btn").forEach((b, i) => b.classList.toggle("active", i === indice));
-    const sol = solucionesActuales[indice];
+function mostrarSolucion(index) {
+    const sol = ultimaRespuesta.resultado.topSoluciones[index];
+    const alerta = document.getElementById("alertaSolucion");
 
-    const credUsados = sol.secciones.reduce((acc, s) => acc + s.creditos, 0);
-    const cursosIncluidos = new Set(sol.secciones.map(s => s.codigoCurso));
-    const omitidos = ultimoGrafoVisual.vertices
-        .map(v => v.codigoCurso)
-        .filter((c, i, arr) => arr.indexOf(c) === i && !cursosIncluidos.has(c));
+    let msg = `<strong>Horario #${index + 1}:</strong> ${sol.totalCursosIncluidos} cursos (${sol.totalCreditos} créditos) · ` +
+        `Aptitud F(K) = ${sol.puntajePreferencia.toFixed(2)} · Tiempo muerto = ${sol.minutosMuertos} min.`;
 
-    const avisoOmitidos = omitidos.length > 0
-        ? ` | Cursos fuera (por C_max o cruce): ${omitidos.join(", ")}`
-        : "";
+    if (sol.totalCursosPrioritariosSolicitados > 0) {
+        msg += ` · <strong>Obligatorios incluidos: ${sol.cursosPrioritariosIncluidos}/${sol.totalCursosPrioritariosSolicitados}</strong>.`;
+    }
 
-    document.getElementById("detalleAptitud").textContent =
-        `Opción #${indice + 1} (${sol.secciones.length} cursos · ${credUsados} créd.) · Aptitud F(K) = ${sol.aptitudBase.toFixed(3)} | Horas muertas: ${sol.minutosMuertos} min | F*(K) = ${sol.aptitudExtendida.toFixed(5)}${avisoOmitidos}`;
+    if (sol.cursosPrioritariosOmitidos && sol.cursosPrioritariosOmitidos.length > 0) {
+        alerta.className = "alerta-danger";
+        msg += `<br>🚨 <strong>Alerta de conflicto crítico:</strong> Fue matemáticamente imposible incluir todos los cursos obligatorios por cruce mutuo entre ellos o porque superan C<sub>max</sub>. Obligatorios excluidos: <strong>${sol.cursosPrioritariosOmitidos.join(", ")}</strong>.`;
+    } else if (sol.cursosOmitidos && sol.cursosOmitidos.length > 0) {
+        alerta.className = "alerta-warn";
+        msg += `<br>⚠️ <strong>Cursos regulares omitidos por C<sub>max</sub> o cruce horario:</strong> ${sol.cursosOmitidos.join(", ")}.`;
+    } else {
+        alerta.className = "alerta-info";
+    }
+    alerta.innerHTML = msg;
 
     dibujarGrillaBase();
-    const grilla = document.getElementById("grillaSemanal");
-    sol.secciones.forEach((sec, idxCurso) => {
-        const color = PALETA[idxCurso % PALETA.length];
+    const colorPorCurso = {};
+    let colorIdx = 0;
+
+    sol.seccionesElegidas.forEach(sec => {
+        if (!colorPorCurso[sec.cursoCodigo]) {
+            colorPorCurso[sec.cursoCodigo] = PALETA_COLORES[colorIdx++ % PALETA_COLORES.length];
+        }
+        const color = colorPorCurso[sec.cursoCodigo];
+
         sec.bloques.forEach(b => {
-            const filaInicio = Math.floor((b.inicioMin - 420) / 60) + 2;
-            const filaFin = Math.ceil((b.finMin - 420) / 60) + 2;
-            const div = document.createElement("div");
-            div.className = "course-block";
-            div.style.backgroundColor = color;
-            div.style.gridColumn = b.dia + 1;
-            div.style.gridRow = `${Math.max(2, filaInicio)} / ${Math.min(17, filaFin)}`;
-            div.innerHTML = `<strong>${sec.codigoCurso} (Sec ${sec.codigoSeccion})</strong><br>${sec.docente}<br><small>${minutesToTime(b.inicioMin)}-${minutesToTime(b.finMin)} · w=${sec.pesoNormalizado.toFixed(2)}</small>`;
-            grilla.appendChild(div);
+            const horaInicio = Math.floor(b.inicioMinutos / 60);
+            const duracionHoras = Math.max(1, Math.ceil((b.finMinutos - b.inicioMinutos) / 60));
+            const celda = document.querySelector(`td[data-dia="${b.dia}"][data-hora="${horaInicio}"]`);
+            if (celda) {
+                const div = document.createElement("div");
+                div.className = "bloque-clase" + (sec.esPrioritario ? " es-prio" : "");
+                div.style.backgroundColor = color;
+                div.style.height = `${duracionHoras * 32 - 4}px`;
+                div.style.position = "absolute";
+                div.style.inset = "2px";
+                div.style.zIndex = "5";
+                const badgePrio = sec.esPrioritario ? "★ OBLIG. · " : "";
+                div.innerHTML = `<strong>${badgePrio}${sec.cursoCodigo} (${sec.codigoSeccion})</strong><br>${sec.profesor}<br>${minAHora(b.inicioMinutos)}-${minAHora(b.finMinutos)}`;
+                celda.appendChild(div);
+            }
         });
     });
 
-    const idsClique = sol.secciones.map(s => s.idGlobal);
-    dibujarGrafoSVG(ultimoGrafoVisual, idsClique);
-}
-
-function dibujarGrafoSVG(grafoVisual, idsClique) {
-    const svg = document.getElementById("svgGrafo");
-    if (!grafoVisual || grafoVisual.vertices.length === 0) {
-        svg.innerHTML = "";
-        return;
-    }
-
-    const cliqueSet = new Set(idsClique);
-    const grupos = [];
-    const mapCursos = new Map();
-    grafoVisual.vertices.forEach(v => {
-        if (!mapCursos.has(v.codigoCurso)) {
-            const arr = [];
-            mapCursos.set(v.codigoCurso, arr);
-            grupos.push(arr);
-        }
-        mapCursos.get(v.codigoCurso).push(v);
-    });
-
-    const N = grupos.length;
-    const width = 960;
-    const height = 520;
-    const colSpacing = width / (N + 1);
-    const coords = new Map();
-    let svgHtml = "";
-
-    grupos.forEach((particion, i) => {
-        const x = colSpacing * (i + 1);
-        const rowSpacing = (height - 90) / (particion.length + 1);
-        svgHtml += `<text x="${x}" y="28" text-anchor="middle" font-size="12" font-weight="bold" fill="#1e3a8a">V${i + 1} (${particion[0].codigoCurso})</text>`;
-        svgHtml += `<rect x="${x - 52}" y="40" width="104" height="${height - 60}" rx="12" fill="none" stroke="#e2e8f0" stroke-dasharray="4"/>`;
-
-        particion.forEach((v, j) => {
-            const y = 45 + rowSpacing * (j + 1);
-            coords.set(v.idGlobal, { x, y, v });
-        });
-    });
-
-    grafoVisual.aristas.forEach(e => {
-        const p1 = coords.get(e.origenId);
-        const p2 = coords.get(e.destinoId);
-        const enClique = cliqueSet.has(e.origenId) && cliqueSet.has(e.destinoId);
-        if (!enClique) {
-            svgHtml += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#cbd5e1" stroke-width="1.3"/>`;
-        }
-    });
-
-    grafoVisual.aristas.forEach(e => {
-        const p1 = coords.get(e.origenId);
-        const p2 = coords.get(e.destinoId);
-        const enClique = cliqueSet.has(e.origenId) && cliqueSet.has(e.destinoId);
-        if (enClique) {
-            svgHtml += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#16a34a" stroke-width="3.2"/>`;
-        }
-    });
-
-    coords.forEach(({ x, y, v }) => {
-        const enClique = cliqueSet.has(v.idGlobal);
-        const fill = enClique ? "#16a34a" : "#ffffff";
-        const stroke = enClique ? "#14532d" : "#2563eb";
-        const textFill = enClique ? "#ffffff" : "#0f172a";
-
-        svgHtml += `
-            <g>
-                <circle cx="${x}" cy="${y}" r="24" fill="${fill}" stroke="${stroke}" stroke-width="2.5"/>
-                <text x="${x}" y="${y - 2}" text-anchor="middle" font-size="11" font-weight="bold" fill="${textFill}">Sec ${v.codigoSeccion}</text>
-                <text x="${x}" y="${y + 11}" text-anchor="middle" font-size="9" fill="${textFill}">w=${v.pesoNormalizado.toFixed(2)}</text>
-            </g>`;
-    });
-
-    svg.innerHTML = svgHtml;
-}
-
-function cambiarVista(vista) {
-    const esHorario = vista === "horario";
-    document.getElementById("vistaHorario").classList.toggle("hidden", !esHorario);
-    document.getElementById("vistaGrafo").classList.toggle("hidden", esHorario);
-    document.getElementById("tabVistaHorario").classList.toggle("active", esHorario);
-    document.getElementById("tabVistaGrafo").classList.toggle("active", !esHorario);
+    dibujarGrafoSVG(ultimaRespuesta.grafo, sol.seccionesElegidas);
 }
 
 function dibujarGrillaBase() {
-    const grilla = document.getElementById("grillaSemanal");
-    grilla.innerHTML = `<div class="grid-header">Hora</div>` + DIAS_FULL.slice(1).map(d => `<div class="grid-header">${d}</div>`).join("");
-    for (let h = 7; h < 22; h++) {
-        const row = h - 7 + 2;
-        const lbl = document.createElement("div");
-        lbl.className = "time-label";
-        lbl.style.gridRow = row;
-        lbl.style.gridColumn = 1;
-        lbl.textContent = `${String(h).padStart(2, "0")}:00`;
-        grilla.appendChild(lbl);
+    const tbody = document.getElementById("cuerpoGrilla");
+    tbody.innerHTML = "";
+    for (let h = 7; h <= 21; h++) {
+        const tr = document.createElement("tr");
+        const tdHora = document.createElement("td");
+        tdHora.className = "hora-col";
+        tdHora.textContent = `${String(h).padStart(2, "0")}:00`;
+        tr.appendChild(tdHora);
 
         for (let d = 1; d <= 6; d++) {
-            const cell = document.createElement("div");
-            cell.className = "grid-cell";
-            cell.style.gridRow = row;
-            cell.style.gridColumn = d + 1;
-            grilla.appendChild(cell);
+            const td = document.createElement("td");
+            td.dataset.dia = d;
+            td.dataset.hora = h;
+            tr.appendChild(td);
         }
+        tbody.appendChild(tr);
     }
 }
 
-// Funciones del Modal para insertar manualmente en BD Local
-function agregarBloqueModalBD() {
-    const dia = Number(document.getElementById("bdDia").value);
-    const inicioMin = timeToMinutes(document.getElementById("bdInicio").value);
-    const finMin = timeToMinutes(document.getElementById("bdFin").value);
-    if (inicioMin >= finMin) return alert("Hora inicio debe ser menor a fin.");
-    bdBloquesTemp.push({ dia, inicioMin, finMin });
-    document.getElementById("bdListaBloques").innerHTML = bdBloquesTemp.map(b =>
-        `<li>${DIAS[b.dia]} ${minutesToTime(b.inicioMin)}-${minutesToTime(b.finMin)}</li>`
-    ).join("");
+function dibujarGrafoSVG(grafoData, seccionesOptimas) {
+    const svg = document.getElementById("svgGrafo");
+    svg.innerHTML = "";
+    const particiones = grafoData.particiones;
+    const aristas = grafoData.aristas;
+    if (!particiones || particiones.length === 0) return;
+
+    const nodosOptimos = new Set(seccionesOptimas.map(s => s.idNodo));
+    const width = Math.max(850, particiones.length * 170);
+    const height = 520;
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+    const coords = {};
+    const colWidth = width / particiones.length;
+
+    particiones.forEach((part, pIdx) => {
+        const x = colWidth * pIdx + colWidth / 2;
+        const esPrio = part[0].esPrioritario;
+        const title = crearElementoSVG("text", {
+            x, y: 28, "text-anchor": "middle", "font-size": "12", "font-weight": "bold",
+            fill: esPrio ? "#b45309" : "#1e3a8a"
+        });
+        title.textContent = (esPrio ? "★ " : "") + part[0].cursoCodigo;
+        svg.appendChild(title);
+
+        const stepY = (height - 80) / (part.length + 1);
+        part.forEach((nodo, nIdx) => {
+            const y = 50 + stepY * (nIdx + 1);
+            coords[nodo.idNodo] = { x, y, nodo };
+        });
+    });
+
+    aristas.forEach(([u, v]) => {
+        if (!coords[u] || !coords[v]) return;
+        const enClique = nodosOptimos.has(u) && nodosOptimos.has(v);
+        const line = crearElementoSVG("line", {
+            x1: coords[u].x, y1: coords[u].y, x2: coords[v].x, y2: coords[v].y,
+            stroke: enClique ? "#10b981" : "#cbd5e1",
+            "stroke-width": enClique ? "3" : "1",
+            "stroke-opacity": enClique ? "0.95" : "0.5"
+        });
+        svg.appendChild(line);
+    });
+
+    Object.values(coords).forEach(({ x, y, nodo }) => {
+        const opt = nodosOptimos.has(nodo.idNodo);
+        const g = crearElementoSVG("g", {});
+        const circle = crearElementoSVG("circle", {
+            cx: x, cy: y, r: opt ? 20 : 16,
+            fill: opt ? "#10b981" : "#ffffff",
+            stroke: opt ? "#047857" : (nodo.esPrioritario ? "#f59e0b" : "#64748b"),
+            "stroke-width": opt ? "3" : (nodo.esPrioritario ? "2.5" : "2")
+        });
+        const label = crearElementoSVG("text", {
+            x, y: y + 4, "text-anchor": "middle", "font-size": "11", "font-weight": "bold",
+            fill: opt ? "#ffffff" : "#0f172a"
+        });
+        label.textContent = nodo.codigoSeccion;
+
+        const sub = crearElementoSVG("text", {
+            x, y: y + 31, "text-anchor": "middle", "font-size": "9.5", fill: "#475569"
+        });
+        sub.textContent = `w=${nodo.pesoNormalizado.toFixed(2)}`;
+
+        g.appendChild(circle);
+        g.appendChild(label);
+        g.appendChild(sub);
+        svg.appendChild(g);
+    });
+}
+
+function crearElementoSVG(tag, attrs) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+}
+
+function cambiarVista(vista) {
+    document.getElementById("vistaHorario").classList.toggle("hidden", vista !== "horario");
+    document.getElementById("vistaGrafo").classList.toggle("hidden", vista !== "grafo");
+    document.getElementById("tabVistaHorario").classList.toggle("active", vista === "horario");
+    document.getElementById("tabVistaGrafo").classList.toggle("active", vista === "grafo");
+}
+
+function minAHora(min) {
+    const h = Math.floor(min / 60);
+    const m = min % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
 function agregarSeccionModalBD() {
-    const codigoSeccion = document.getElementById("bdSecCodigo").value.trim() || "01";
-    const docente = document.getElementById("bdSecDocente").value.trim() || "Docente Asignado";
-    if (bdBloquesTemp.length === 0) return alert("Agregue al menos un bloque horario.");
-    bdSeccionesTemp.push({ codigoSeccion, docente, prioridad: 1, bloques: [...bdBloquesTemp] });
-    bdBloquesTemp = [];
-    document.getElementById("bdListaBloques").innerHTML = "";
-    document.getElementById("bdSecCodigo").value = "";
-    document.getElementById("bdSecDocente").value = "";
-    document.getElementById("bdResumenSecciones").textContent = `Secciones listas para guardar: ${bdSeccionesTemp.length}`;
+    const cont = document.getElementById("bdSeccionesContainer");
+    const div = document.createElement("div");
+    div.className = "bd-sec-card";
+    div.innerHTML = `
+        <div class="form-row">
+            <label>Cód. Sección: <input type="text" class="bd-sec-cod" placeholder="A"></label>
+            <label>Profesor: <input type="text" class="bd-sec-prof" placeholder="Dr. Gauss"></label>
+        </div>
+        <div class="bd-bloques" style="margin-top:6px;"></div>
+        <button type="button" class="btn btn-secondary btn-add-b" style="color:#1e3a8a; border-color:#cbd5e1; margin-top:4px; font-size:0.75rem;">+ Bloque Horario</button>
+    `;
+    div.querySelector(".btn-add-b").onclick = () => agregarBloqueEnCard(div.querySelector(".bd-bloques"));
+    agregarBloqueEnCard(div.querySelector(".bd-bloques"));
+    cont.appendChild(div);
+}
+
+function agregarBloqueModalBD() { agregarSeccionModalBD(); }
+
+function agregarBloqueEnCard(container) {
+    const row = document.createElement("div");
+    row.className = "form-row";
+    row.style.marginTop = "4px";
+    row.innerHTML = `
+        <select class="b-dia" style="padding:4px;">
+            <option value="1">Lunes</option><option value="2">Martes</option><option value="3">Miércoles</option>
+            <option value="4">Jueves</option><option value="5">Viernes</option><option value="6">Sábado</option>
+        </select>
+        <input type="time" class="b-ini" value="08:00">
+        <input type="time" class="b-fin" value="10:00">
+    `;
+    container.appendChild(row);
 }
 
 async function guardarCursoEnBD() {
-    const ciclo = document.getElementById("bdCiclo").value.trim() || "Ciclo V";
-    const codigoCurso = document.getElementById("bdCodigo").value.trim().toUpperCase();
-    const nombreCurso = document.getElementById("bdNombre").value.trim();
+    const ciclo = document.getElementById("bdCiclo").value;
+    const codigo = document.getElementById("bdCodigo").value;
+    const nombre = document.getElementById("bdNombre").value;
     const creditos = Number(document.getElementById("bdCreditos").value);
-    if (!codigoCurso || !nombreCurso || bdSeccionesTemp.length === 0) {
-        return alert("Complete los datos del curso y añada al menos una sección.");
-    }
 
-    await fetch("/api/horarios/catalogo", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ciclo, codigoCurso, nombreCurso, creditos, secciones: bdSeccionesTemp })
+    const secciones = [];
+    document.querySelectorAll(".bd-sec-card").forEach(card => {
+        const codigoSeccion = card.querySelector(".bd-sec-cod").value;
+        const profesor = card.querySelector(".bd-sec-prof").value;
+        const bloques = [];
+        card.querySelectorAll(".bd-bloques .form-row").forEach(r => {
+            const dia = Number(r.querySelector(".b-dia").value);
+            const [hi, mi] = r.querySelector(".b-ini").value.split(":").map(Number);
+            const [hf, mf] = r.querySelector(".b-fin").value.split(":").map(Number);
+            bloques.push({ dia, inicioMinutos: hi * 60 + mi, finMinutos: hf * 60 + mf });
+        });
+        if (codigoSeccion && bloques.length > 0) secciones.push({ codigoSeccion, profesor, bloques });
     });
 
-    bdSeccionesTemp = [];
-    document.getElementById("bdCodigo").value = "";
-    document.getElementById("bdNombre").value = "";
-    document.getElementById("bdResumenSecciones").textContent = "";
-    document.getElementById("modalBD").classList.add("hidden");
-    await cargarCatalogoDesdeBD();
+    const res = await fetch("/api/horarios/cursos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ciclo, codigo, nombre, creditos, secciones })
+    });
+    if (res.ok) {
+        document.getElementById("modalBD").classList.add("hidden");
+        document.getElementById("bdSeccionesContainer").innerHTML = "";
+        await cargarCatalogoDesdeBD();
+    } else {
+        const err = await res.json();
+        alert(err.error || "Error al guardar curso");
+    }
 }

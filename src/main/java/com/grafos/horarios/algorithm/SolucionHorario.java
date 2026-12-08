@@ -3,62 +3,78 @@ package com.grafos.horarios.algorithm;
 import com.grafos.horarios.model.BloqueHorario;
 import com.grafos.horarios.model.Seccion;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
+import java.util.*;
 
-/**
- * Representa un subgrafo completo (clique transversal) K ⊆ G
- * con su función de aptitud F(K) y desempate por horas muertas F*(K).
- */
 public class SolucionHorario implements Comparable<SolucionHorario> {
-    private static final double EPSILON = 1e-6; // Factor ε << 1 (Cap. 6.1 Q3)
+    private static final double EPSILON_HORAS_MUERTAS = 1e-4;
 
-    private final List<Seccion> secciones;
-    private final double aptitudBase;      // F(K) = ∑ w(v)
-    private final int minutosMuertos;      // Hm(K)
-    private final double aptitudExtendida; // F*(K) = F(K) - ε * Hm(K)
+    private final List<Seccion> seccionesElegidas;
+    private final List<String> cursosOmitidos;
+    private final List<String> cursosPrioritariosOmitidos;
+    private final int cursosPrioritariosIncluidos;
+    private final int totalCursosPrioritariosSolicitados;
+    private final int totalCursosIncluidos;
+    private final int totalCreditos;
+    private final double puntajePreferencia;
+    private final int horasMuertas;
+    private final double aptitudExtendida;
 
-    public SolucionHorario(List<Seccion> secciones) {
-        this.secciones = List.copyOf(secciones);
-        this.aptitudBase = secciones.stream()
-                .mapToDouble(Seccion::getPesoNormalizado)
-                .sum();
-        this.minutosMuertos = calcularMinutosMuertos(secciones);
-        this.aptitudExtendida = this.aptitudBase - (EPSILON * this.minutosMuertos);
+    public SolucionHorario(List<Seccion> seccionesElegidas,
+                           List<String> cursosOmitidos,
+                           List<String> cursosPrioritariosOmitidos,
+                           int totalCursosPrioritariosSolicitados) {
+        this.seccionesElegidas = new ArrayList<>(seccionesElegidas);
+        this.cursosOmitidos = new ArrayList<>(cursosOmitidos);
+        this.cursosPrioritariosOmitidos = new ArrayList<>(cursosPrioritariosOmitidos);
+        this.totalCursosPrioritariosSolicitados = totalCursosPrioritariosSolicitados;
+        this.totalCursosIncluidos = seccionesElegidas.size();
+        this.cursosPrioritariosIncluidos = (int) seccionesElegidas.stream()
+                .filter(Seccion::isEsPrioritario)
+                .count();
+        this.totalCreditos = seccionesElegidas.stream().mapToInt(Seccion::getCreditos).sum();
+        this.puntajePreferencia = seccionesElegidas.stream().mapToDouble(Seccion::getPesoNormalizado).sum();
+        this.horasMuertas = calcularHorasMuertas(seccionesElegidas);
+        this.aptitudExtendida = this.puntajePreferencia - (EPSILON_HORAS_MUERTAS * this.horasMuertas);
     }
 
-    /**
-     * Calcula Hm(K): suma de minutos libres entre bloques consecutivos del mismo día.
-     */
-    private int calcularMinutosMuertos(List<Seccion> clique) {
-        int totalMuertos = 0;
-        for (int dia = 1; dia <= 7; dia++) {
-            final int d = dia;
-            List<BloqueHorario> bloquesDia = new ArrayList<>();
-            for (Seccion s : clique) {
-                for (BloqueHorario b : s.getBloques()) {
-                    if (b.dia() == d) {
-                        bloquesDia.add(b);
-                    }
-                }
-            }
-            bloquesDia.sort(Comparator.comparingInt(BloqueHorario::inicioMin));
-            for (int i = 0; i < bloquesDia.size() - 1; i++) {
-                totalMuertos += bloquesDia.get(i).minutosMuertosCon(bloquesDia.get(i + 1));
+    private int calcularHorasMuertas(List<Seccion> secciones) {
+        Map<Integer, List<BloqueHorario>> porDia = new HashMap<>();
+        for (Seccion s : secciones) {
+            for (BloqueHorario b : s.getBloques()) {
+                porDia.computeIfAbsent(b.getDia(), k -> new ArrayList<>()).add(b);
             }
         }
-        return totalMuertos;
+        int muertos = 0;
+        for (List<BloqueHorario> bloquesDia : porDia.values()) {
+            bloquesDia.sort(Comparator.comparingInt(BloqueHorario::getInicioHora));
+            for (int i = 1; i < bloquesDia.size(); i++) {
+                int hueco = bloquesDia.get(i).getInicioHora() - bloquesDia.get(i - 1).getFinHora();
+                if (hueco > 0) muertos += hueco;
+            }
+        }
+        return muertos;
     }
 
     @Override
     public int compareTo(SolucionHorario otra) {
-        // Ordenamiento descendente por F*(K)
+        if (this.cursosPrioritariosIncluidos != otra.cursosPrioritariosIncluidos) {
+            return Integer.compare(otra.cursosPrioritariosIncluidos, this.cursosPrioritariosIncluidos);
+        }
+        if (this.totalCursosIncluidos != otra.totalCursosIncluidos) {
+            return Integer.compare(otra.totalCursosIncluidos, this.totalCursosIncluidos);
+        }
         return Double.compare(otra.aptitudExtendida, this.aptitudExtendida);
     }
 
-    public List<Seccion> getSecciones() { return secciones; }
-    public double getAptitudBase() { return aptitudBase; }
-    public int getMinutosMuertos() { return minutosMuertos; }
+    public List<Seccion> getSeccionesElegidas() { return seccionesElegidas; }
+    public List<String> getCursosOmitidos() { return cursosOmitidos; }
+    public List<String> getCursosPrioritariosOmitidos() { return cursosPrioritariosOmitidos; }
+    public int getCursosPrioritariosIncluidos() { return cursosPrioritariosIncluidos; }
+    public int getTotalCursosPrioritariosSolicitados() { return totalCursosPrioritariosSolicitados; }
+    public int getTotalCursosIncluidos() { return totalCursosIncluidos; }
+    public int getTotalCreditos() { return totalCreditos; }
+    public double getPuntajePreferencia() { return puntajePreferencia; }
+    public int getHorasMuertas() { return horasMuertas; }
+    public int getMinutosMuertos() { return horasMuertas * 60; }
     public double getAptitudExtendida() { return aptitudExtendida; }
 }
