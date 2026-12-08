@@ -185,11 +185,3 @@ La API `POST /api/horarios/optimizar` también se puede invocar directamente con
 ```
 
 Los valores del ejemplo son ilustrativos; `cursoId` y los identificadores de sección deben corresponder a datos existentes en el catálogo.
-
-## Autores
-
-Integrantes de **UNI - FIIS**:
-
-- `[Nombre y apellidos del integrante 1]`
-- `[Nombre y apellidos del integrante 2]`
-- `[Nombre y apellidos del integrante 3]`
